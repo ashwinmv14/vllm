@@ -2342,6 +2342,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.kv_connector.finish_forward()
 
+        if cudagraph_stats is not None:
+            route = self.model_state.decode_route(cudagraph_stats)
+            if route is not None:
+                cudagraph_stats = replace(cudagraph_stats, decode_route=route)
+
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
                 if self.pp_handler is not None:

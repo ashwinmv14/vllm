@@ -16,6 +16,7 @@ from typing import Any, NamedTuple
 
 import torch
 
+from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import CUDAGraphMode
 from vllm.distributed import get_dcp_group, get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -116,6 +117,24 @@ def step_reason(
     return None
 
 
+# the metric label of a decode step, by why `plan` skipped it
+_ROUTES = {
+    "piecewise graph": "piecewise_graph",
+    "unsupported width": "unsupported_width",
+    "not uniform": "not_uniform",
+    "not spec-verify": "not_uniform",
+    "MLA: not uniform": "not_uniform",
+    "pipeline stage": "other",
+    "no KV cache": "other",
+    "no forward context": "other",
+    "no metadata": "other",
+    "not pure decode": "other",
+    "no MLA decode metadata": "other",
+    "MLA: not pure decode": "other",
+    "MLA: Gluon decode": "other",
+}
+
+
 def agree(reasons: list[str], group, what: str) -> None:
     """Raises on every TP rank if any rank has `reasons`: a rank that refused
     alone would leave the others spinning in-kernel."""
@@ -202,6 +221,10 @@ class SpecializedDecode:
         )
         # `_kv_key` of the KV cache prepare_kv bound
         self._kv: tuple | None = None
+        # why the last `plan` returned None, and the same for each FULL graph, by
+        # its padded tokens (None: the kernels run)
+        self.skip_reason: str | None = None
+        self._graph_reasons: dict[int, str | None] = {}
         m1c = [w for w in config.widths if m1c_at(runner, w)]
         mla = f"M1 (M1c in K2 at widths {m1c})" if m1c else "M1"
         logger.info(
@@ -229,12 +252,30 @@ class SpecializedDecode:
         """Checks and binds the KDA states and MLA caches vLLM just bound (the
         CUDA-graph memory profiling cache, then the real one)."""
         self._kv = None
+        self._graph_reasons = {}  # the graphs are captured again
         if self._kv_key() is None:
             return
         caches = {k.layer.self_attn.prefix: k.caches() for k in self.kda}
         caches.update({k.wrapper.mla_attn.layer_name: k.caches() for k in self.mla})
         agree(cache_reasons(caches), get_tp_group().cpu_group, "the KV caches")
         self._kv = self._kv_key()
+
+    def _skip_reason(self, width, context, intermediate_tensors) -> str | None:
+        """Why `plan` returns None for this step, else None."""
+        if intermediate_tensors is not None:
+            return "pipeline stage"
+        if self._kv is None:
+            return "no KV cache"
+        if context is None:
+            return "no forward context"
+        if context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+            return "piecewise graph"
+        if width not in self.kernels:
+            return "unsupported width"
+        runner, q = self.runner, self.config.q
+        return step_reason(
+            context.attn_metadata, runner.kda_prefix, width, q, runner.mla_prefix
+        )
 
     def plan(self, positions: torch.Tensor, intermediate_tensors) -> Step | None:
         """This step's plan, or None to run vLLM's layers.
@@ -253,37 +294,38 @@ class SpecializedDecode:
         fewer requests than its graph pads whole requests (NULL_BLOCK_ID state,
         one accepted token), which the kernels serve like real ones.
         """
-        if intermediate_tensors is not None or self._kv is None:
-            return None
-        if not is_forward_context_available():
-            return None
-        context = get_forward_context()
-        if context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
-            return None
         width = positions.size(-1)
-        kernels = self.kernels.get(width)
-        if kernels is None:
+        context = get_forward_context() if is_forward_context_available() else None
+        reason = self._skip_reason(width, context, intermediate_tensors)
+        self.skip_reason = reason
+        if (
+            context is not None
+            and context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+            and self._kv is not None
+            and self._graph_reasons.setdefault(width, reason) != reason
+        ):
+            self._graph_reasons[width] = "graphs of one size differ"
+        if context is None or reason is not None:
             return None
         md = context.attn_metadata
-        runner = self.runner
-        if (
-            step_reason(
-                md,
-                runner.kda_prefix,
-                width,
-                self.config.q,
-                runner.mla_prefix,
-            )
-            is not None
-        ):
-            return None
         assert isinstance(md, dict)
         if self._kv_key() != self._kv:
             raise RuntimeError(
                 "Kimi-K3 specialized decode: the KV cache was re-bound without "
                 "prepare_kv (ModelState.initialize_kv_cache)"
             )
-        return Step(width, md, kernels)
+        return Step(width, md, self.kernels[width])
+
+    def step_route(self, stat: CUDAGraphStat) -> str:
+        """The metric label of the step just run. Graph replays skip `plan`."""
+        reason = self.skip_reason
+        if stat.runtime_mode == "FULL":
+            reason = self._graph_reasons.get(stat.num_padded_tokens, "unknown graph")
+        elif stat.runtime_mode == "PIECEWISE":
+            reason = "piecewise graph"
+        if reason is None:
+            return "mono"
+        return _ROUTES.get(reason, "other") if stat.is_decode else "prefill_or_mixed"
 
     def after_step(self) -> None:
         """Once per executed step, from compute_logits (eager on every rank, also

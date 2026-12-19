@@ -25,3 +25,7 @@ class KimiK3ModelState(MambaHybridModelState):
         decode = self.language_model.specialized_decode
         if decode is not None:
             decode.prepare_kv()
+
+    def decode_route(self, stat):
+        decode = self.language_model.specialized_decode
+        return None if decode is None else decode.step_route(stat)

@@ -9,6 +9,7 @@ any change to a default bucket boundary must show up as a failing test here.
 import prometheus_client
 import pytest
 
+from vllm.compilation.cuda_graph import DECODE_ROUTES, CUDAGraphStat
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.watermarking import WatermarkConfig
@@ -19,6 +20,7 @@ from vllm.v1.metrics.buckets import (
 )
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.stats import SchedulerStats
 
 pytestmark = pytest.mark.cpu_test
 
@@ -330,5 +332,43 @@ def test_watermark_requests_counter_registration(with_config: bool):
         PrometheusStatLogger(config)
         names = {m.name for m in prometheus_client.REGISTRY.collect()}
         assert ("vllm:watermark_requests" in names) == with_config
+    finally:
+        unregister_vllm_metrics()
+
+
+def test_specialized_decode_steps_counter():
+    """An engine's series all appear with its first routed step, and only then."""
+
+    def routed_steps() -> dict[tuple[str, str], float]:
+        return {
+            (s.labels["engine"], s.labels["route"]): s.value
+            for metric in prometheus_client.REGISTRY.collect()
+            for s in metric.samples
+            if s.name == "vllm:specialized_decode_steps_total"
+        }
+
+    def record(engine_idx: int, route: str | None) -> None:
+        stat = CUDAGraphStat(4, 4, 0, "FULL", True, route)
+        stats = SchedulerStats(cudagraph_stats=stat)
+        stat_logger.record(stats, None, engine_idx=engine_idx)
+
+    try:
+        config = build_logger_config(ObservabilityConfig())
+        stat_logger = PrometheusStatLogger(config, engine_indexes=[0, 1])
+        record(0, None)
+        record(1, None)
+        assert routed_steps() == {}
+        record(0, "mono")
+        assert routed_steps() == {("0", r): r == "mono" for r in DECODE_ROUTES}
+
+        record(0, "mono")
+        record(0, "prefill_or_mixed")
+        record(1, "not_uniform")
+        record(1, None)
+        assert {key: n for key, n in routed_steps().items() if n} == {
+            ("0", "mono"): 2,
+            ("0", "prefill_or_mixed"): 1,
+            ("1", "not_uniform"): 1,
+        }
     finally:
         unregister_vllm_metrics()

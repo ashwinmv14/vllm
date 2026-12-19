@@ -7,6 +7,7 @@ from typing import Any, ClassVar, cast
 import torch
 import torch.nn as nn
 
+from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
@@ -312,6 +313,10 @@ class ModelState(ABC):
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """(drafted, verified) draft tokens per request, when the custom sampler
         already counted them for this step."""
+        return None
+
+    def decode_route(self, stat: CUDAGraphStat) -> str | None:
+        """How a model with a specialized decode ran the forward `stat` describes."""
         return None
 
     def post_update_done(self, sampled_tokens: torch.Tensor) -> bool:

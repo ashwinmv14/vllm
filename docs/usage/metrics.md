@@ -41,6 +41,34 @@ The following metrics are exposed:
 
 --8<-- "gen:metrics-spec-decode"
 
+## Specialized Decode Metrics
+
+`vllm:specialized_decode_steps_total` counts the steps of Kimi-K3 on AMD with
+`--additional-config '{"decode_backend": "latency_specialized"}'`, by `route`:
+whether the specialized decode kernels were chosen, and if not, why. The share of
+decode steps that chose the kernels:
+
+```promql
+sum(rate(vllm:specialized_decode_steps_total{route="mono"}[5m]))
+  / sum(rate(vllm:specialized_decode_steps_total{route!="prefill_or_mixed"}[5m]))
+```
+
+| `route` | Meaning |
+| --- | --- |
+| `mono` | The specialized kernels were chosen. Every other route runs vLLM's own layers. |
+| `prefill_or_mixed` | The step holds prompt tokens to prefill. |
+| `unsupported_width` | No kernels for this many rows (requests x tokens per request). Expected for decode steps above 16 rows, and for steps without drafts under speculative decoding. |
+| `not_uniform` | The requests don't all have the configured number of tokens, such as short drafts under speculative decoding. |
+| `piecewise_graph` | The decode step ran under a PIECEWISE CUDA graph. |
+| `other` | Any other reason. |
+
+Limits:
+
+- Only the Python frontend exports it (`VLLM_USE_RUST_FRONTEND=0`).
+- It counts routing decisions, not proven kernel launches.
+- One rank per engine reports it, not every tensor-parallel rank.
+- The series appear with an engine's first such step.
+
 ## NIXL KV Connector Metrics
 
 --8<-- "gen:metrics-nixl"

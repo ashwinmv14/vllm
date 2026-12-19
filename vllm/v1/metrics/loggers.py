@@ -9,7 +9,7 @@ from collections.abc import Callable
 from prometheus_client import Counter, Gauge, Histogram
 
 import vllm.envs as envs
-from vllm.compilation.cuda_graph import CUDAGraphLogging
+from vllm.compilation.cuda_graph import DECODE_ROUTES, CUDAGraphLogging
 from vllm.config import CUDAGraphMode, SupportsMetricsInfo, VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.metrics import (
     ECConnectorLogging,
@@ -936,6 +936,18 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             for batch in ("decode", "prefill")
         }
 
+        # An engine's series are created with its first routed step, so that only
+        # models with a specialized decode have them.
+        self.counter_specialized_decode_steps = self._counter_cls(
+            name="vllm:specialized_decode_steps",
+            documentation=(
+                "Number of target-model forwards of a model with a specialized "
+                "decode, by the route chosen (mono: its kernels, else why not)."
+            ),
+            labelnames=labelnames + ["route"],
+        )
+        self.routed_engines: set[int] = set()
+
         histogram_max_num_generation_tokens_request = self._histogram_cls(
             name="vllm:request_max_num_generation_tokens",
             documentation="Histogram of maximum number of requested generation tokens.",
@@ -1259,6 +1271,15 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             ):
                 cg_metrics[0].observe(cg_stat.num_unpadded_tokens)
                 cg_metrics[1].inc(cg_stat.num_paddings)
+
+            if cg_stat is not None and cg_stat.decode_route is not None:
+                counter = self.counter_specialized_decode_steps
+                labelvalues = self.per_engine_labelvalues[engine_idx]
+                if engine_idx not in self.routed_engines:
+                    self.routed_engines.add(engine_idx)
+                    for route in DECODE_ROUTES:
+                        counter.labels(*labelvalues, route)
+                counter.labels(*labelvalues, cg_stat.decode_route).inc()
 
             if (
                 self.kv_cache_metrics_enabled

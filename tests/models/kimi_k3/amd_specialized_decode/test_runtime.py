@@ -3,12 +3,18 @@
 """Kimi-K3's specialized decode on CPU: the switch, its widths and layers, its
 refusals (config, loaded weights, caches) and plan() routing."""
 
+import ast
+import inspect
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
+from vllm.compilation.cuda_graph import DECODE_ROUTES, CUDAGraphStat
 from vllm.config import (
+    CompilationConfig,
     CompilationMode,
     CUDAGraphMode,
     KVTransferConfig,
@@ -37,6 +43,9 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.guards import (
 )
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.worker.gpu import cudagraph_utils
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
 def test_dsa_layers_use_k2_after_sparse_attention():
@@ -687,6 +696,7 @@ def _decode(monkeypatch, mode=CUDAGraphMode.FULL, md=None, q=4, mla_prefix=""):
         for w in (4, 8)
     }
     decode._kv = (1, 2)
+    decode.skip_reason, decode._graph_reasons = None, {}
     monkeypatch.setattr(SpecializedDecode, "_kv_key", lambda self: (1, 2))
     context = SimpleNamespace(
         cudagraph_runtime_mode=mode,
@@ -753,6 +763,181 @@ def test_plan_runs_other_steps_stock(monkeypatch, mode, tokens, md, intermediate
     assert decode.plan(torch.zeros(tokens), intermediate) is None
 
 
+def _route(decode, width):
+    return decode.step_route(CUDAGraphStat(width, width, 0, "FULL", True))
+
+
+def test_step_route_of_a_size_captured_more_than_once(monkeypatch):
+    """Startup runs a size unbound, eagerly, then captures it for memory profiling
+    and for real. Only captures that disagree leave its route unknown."""
+    decode = _decode(monkeypatch)
+    context = decode_mod.get_forward_context()
+    full, eager = CUDAGraphMode.FULL, CUDAGraphMode.NONE
+    for decode._kv, context.cudagraph_runtime_mode in (
+        (None, full), ((1, 2), eager), ((1, 2), full), ((1, 2), full)
+    ):  # fmt: skip
+        decode.plan(torch.zeros(4), None)
+    assert _route(decode, 4) == "mono"
+    for context.attn_metadata in (_kda_metadata(num_prefills=1), _kda_metadata()):
+        decode.plan(torch.zeros(4), None)
+        assert _route(decode, 4) == "other"
+
+
+class _Engine:
+    """`plan` behind the runner's real batch classification, graph dispatch and
+    stats, with stand-ins for the attention metadata, the kernels and the GPU."""
+
+    def __init__(self, monkeypatch, mode, q):
+        from vllm.models.kimi_k3.amd.kda_metadata import KimiK3ROCmKDAMetadataBuilder
+
+        resolver = CompilationConfig(cudagraph_mode=mode)
+        resolver.splitting_ops = list(resolver._attention_ops)
+        mode = resolver.resolve_cudagraph_mode_and_sizes(
+            KimiK3ROCmKDAMetadataBuilder._cudagraph_support, "KDA", q
+        )
+        seqs = 32 // q
+        self.q, self.decode = q, _decode(monkeypatch, q=q)
+        self.decode.kernels = dict.fromkeys((4, 8, 16), {})
+        rank = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        monkeypatch.setattr(cudagraph_utils, "get_pp_group", lambda: rank)
+        platform = type(cudagraph_utils.current_platform)
+        monkeypatch.setattr(platform, "_global_graph_pool", object())
+        config = Mock()
+        config.scheduler_config.max_num_seqs = seqs
+        config.model_config.max_model_len = 1024
+        config.compilation_config = SimpleNamespace(
+            prefill_cudagraph_capture_token_sizes=[4, 8, 16, 32, 64],
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8, 16, 32],
+            max_cudagraph_capture_size=64,
+            max_decode_cudagraph_capture_tokens=None,
+            use_breakable_cudagraph=False,
+        )
+        self.manager = cudagraph_utils.CudaGraphManager(
+            config, torch.device("cpu"), mode, {q: seqs}
+        )
+        self.capture()
+
+    def plan(self, mode, width, rows, prefills=0) -> bool:
+        """Whether this forward gets a Step."""
+        md: dict = dict(uniform_spec_sequence_length=width // rows)
+        if self.q == 1:
+            md = dict(num_decodes=rows, non_spec_state_indices_tensor=torch.zeros(rows))
+        md["num_spec_decodes"] = 0 if self.q == 1 else rows
+        context = decode_mod.get_forward_context()
+        context.cudagraph_runtime_mode = mode
+        context.attn_metadata = _kda_metadata(num_prefills=prefills, **md)
+        return self.decode.plan(torch.zeros(width), None) is not None
+
+    def capture(self):
+        self.graphs = {
+            d: self.plan(d.cg_mode, d.num_tokens, d.num_tokens // self.q)
+            for descs in self.manager._capture_descs.values()
+            for d in descs
+        }
+        self.manager._graphs_captured = True
+
+    def step(self, rows) -> str:
+        """The graph mode and label of a step of (scheduled, computed prompt,
+        prompt) token rows: `mono` if and only if the forward it ran had a Step."""
+        tokens, computed, prompt = map(np.array, zip(*rows))
+        out = SchedulerOutput.make_empty()
+        out.num_scheduled_tokens = {str(i): int(n) for i, n in enumerate(tokens)}
+        out.total_num_scheduled_tokens = int(tokens.sum())
+        runner = Mock(decode_query_len=self.q, pcp_manager=None, use_pp=False)
+        runner.req_states.req_id_to_index = {str(i): i for i in range(len(rows))}
+        runner.req_states.prefill_len.np = prompt
+        runner.req_states.num_computed_prefill_tokens = computed
+        batch, uniform = GPUModelRunner.gather_batch_req_state(runner, out, False)
+        n, is_decode = batch.num_tokens, batch.decode_graph_eligible
+        max_query_len = int(tokens.max()) if is_decode else None
+        desc = self.manager.dispatch(len(rows), n, uniform, 0, max_query_len)
+        ran = self.graphs.get(desc)
+        if desc.cg_mode == CUDAGraphMode.NONE:
+            ran = self.plan(desc.cg_mode, n, len(rows), int((computed == 0).sum()))
+        stat = cudagraph_utils.make_cudagraph_stats(desc, n, is_decode)
+        route = self.decode.step_route(stat)
+        assert (route == "mono") == ran
+        return f"{stat.runtime_mode} {route}"
+
+
+def _decodes(n, q=1):
+    return [(q, 10, 10)] * n
+
+
+_EAGER, _PIECEWISE = CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE
+_FULL, _BOTH = CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE
+_PREFILL_GRAPH = "PIECEWISE prefill_or_mixed"
+_PREFILL = [(30, 0, 30)]
+_TAIL = [(1, 9, 10)]  # the last prompt token, which runs as a decode
+
+
+@pytest.mark.parametrize(
+    "mode, q, steps, last",
+    [
+        (_FULL, 1, [_decodes(4)] * 100, "FULL mono"),
+        (_FULL, 1, [_decodes(3)], "FULL mono"),  # padded to 4
+        (_FULL, 4, [_decodes(3, 4)], "FULL mono"),  # padded to 4
+        (_FULL, 1, [_TAIL * 4], "FULL mono"),
+        (_FULL, 1, [_decodes(32)], "FULL unsupported_width"),
+        (_FULL, 1, [_PREFILL, _decodes(4)], "FULL mono"),
+        (_FULL, 1, [_decodes(4), _PREFILL], "NONE prefill_or_mixed"),
+        (_EAGER, 1, [_decodes(4)], "NONE mono"),
+        (_EAGER, 1, [_TAIL * 4], "NONE mono"),
+        (_EAGER, 1, [_decodes(20)], "NONE unsupported_width"),
+        (_EAGER, 4, [_decodes(2, 2)], "NONE not_uniform"),  # short drafts
+        (_EAGER, 1, [_decodes(2) + [(6, 0, 6)]], "NONE prefill_or_mixed"),
+        (_PIECEWISE, 1, [_PREFILL], _PREFILL_GRAPH),
+        (_PIECEWISE, 1, [_decodes(4)], "PIECEWISE piecewise_graph"),
+        # a PIECEWISE prefill graph and a FULL decode graph of one size
+        (CUDAGraphMode.FULL, 1, [_decodes(4), [(4, 0, 4)]], _PREFILL_GRAPH),
+        (CUDAGraphMode.FULL, 1, [[(4, 0, 4)], _decodes(4)], "FULL mono"),
+        (_BOTH, 4, [_decodes(1, 4), [(4, 0, 4)]], _PREFILL_GRAPH),
+        (_BOTH, 4, [[(4, 0, 4)], _decodes(1, 4)], "FULL mono"),
+    ],
+)
+def test_step_route_matches_what_ran(monkeypatch, mode, q, steps, last):
+    engine = _Engine(monkeypatch, mode, q)
+    assert [engine.step(rows) for rows in steps][-1] == last
+
+
+def test_step_route_follows_graphs_captured_for_a_new_kv_cache(monkeypatch):
+    engine = _Engine(monkeypatch, _FULL, 1)
+    decode, kernels = engine.decode, engine.decode.kernels
+    decode.kda, decode.mla = [], []
+    for name in ("get_tp_group", "agree", "cache_reasons"):
+        monkeypatch.setattr(decode_mod, name, Mock())
+    for decode.kernels, route in (({}, "unsupported_width"), (kernels, "mono")):
+        decode.prepare_kv()
+        engine.capture()
+        assert engine.step(_decodes(4)) == f"FULL {route}"
+
+
+def test_every_skip_reason_has_a_route():
+    returned = [
+        node.value
+        for fn in (step_reason, SpecializedDecode._skip_reason)
+        for node in ast.walk(ast.parse(inspect.getsource(fn).strip()))
+        if isinstance(node, ast.Return)
+    ]
+    reasons = {node.value for node in returned if isinstance(node, ast.Constant)}
+    assert reasons - {None} == decode_mod._ROUTES.keys()
+    routes = {"mono", "prefill_or_mixed", *decode_mod._ROUTES.values()}
+    assert routes == set(DECODE_ROUTES)
+    # the one return that is no literal is _skip_reason's call of step_reason
+    assert sum(not isinstance(node, ast.Constant) for node in returned) == 1
+
+
+def test_model_state_reports_the_route(monkeypatch):
+    from vllm.models.kimi_k3.amd.specialized_decode.model_state import KimiK3ModelState
+
+    state = object.__new__(KimiK3ModelState)
+    state.language_model = SimpleNamespace(specialized_decode=None)
+    stat = CUDAGraphStat(4, 4, 0, "PIECEWISE", True)
+    assert state.decode_route(stat) is None
+    state.language_model.specialized_decode = _decode(monkeypatch)
+    assert state.decode_route(stat) == "piecewise_graph"
+
+
 def test_plan_runs_stock_before_a_kv_cache_is_bound(monkeypatch):
     decode = _decode(monkeypatch)
     decode._kv = None
@@ -778,6 +963,8 @@ def test_plan_accepts_the_cache_rebound_at_another_block_count(monkeypatch):
     decode._kv = decode._kv_key()
     attn.kv_cache = (None, pool[:5])
     assert decode.plan(torch.zeros(4), None) is not None
+    attn.kv_cache = (None, pool)  # grown, the graph not captured again
+    assert _route(decode, 4) == "mono"
     attn.kv_cache = (None, pool.view(8, 3, 2))
     with pytest.raises(RuntimeError, match="without prepare_kv"):
         decode.plan(torch.zeros(4), None)

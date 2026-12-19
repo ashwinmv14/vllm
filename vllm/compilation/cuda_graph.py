@@ -27,6 +27,16 @@ from vllm.utils.torch_utils import current_stream, weak_ref_tensors
 
 logger = init_logger(__name__)
 
+# The values of `CUDAGraphStat.decode_route`.
+DECODE_ROUTES = (
+    "mono",
+    "prefill_or_mixed",
+    "unsupported_width",
+    "not_uniform",
+    "piecewise_graph",
+    "other",
+)
+
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class CUDAGraphStat:
@@ -36,6 +46,8 @@ class CUDAGraphStat:
     runtime_mode: str
     # No prefill rows, apart from one-token prefills that run as decodes.
     is_decode: bool
+    # How a model with a specialized decode ran the step, else None.
+    decode_route: str | None = dataclasses.field(default=None, compare=False)
 
     @property
     def batch(self) -> str:

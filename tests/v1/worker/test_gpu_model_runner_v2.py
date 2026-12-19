@@ -14,6 +14,7 @@ import torch
 import vllm.distributed.aux_output_connector.worker as aux_output_worker
 import vllm.v1.worker.gpu.model_runner as model_runner_module
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import (
     AttentionConfig,
     AuxOutputConfig,
@@ -48,6 +49,7 @@ from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as ar_module
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 
@@ -76,6 +78,65 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
         GPUModelRunner.execute_model(runner, scheduler_output)
 
     assert dispatch.call_args.kwargs["max_query_len"] == expected_bound
+
+
+@pytest.mark.parametrize("dummy_run", [False, True])
+@pytest.mark.parametrize("route", [None, "mono"])
+def test_decode_route_is_read_after_the_forward(monkeypatch, route, dummy_run):
+    """Real steps ask the model state for a route once the forward ran. Without
+    one (the default hook) the step's stat is passed on as it is."""
+    calls = []
+    runner = Mock(
+        lora_config=None,
+        aux_output_connector=None,
+        encoder_cache=None,
+        pcp_manager=None,
+        adaptive_verification=None,
+        is_encoder_decoder=False,
+        uses_inputs_embeds=False,
+        use_aux_hidden_state_outputs=False,
+        dcp_size=1,
+        max_model_len=8,
+        max_num_reqs=1,
+        input_buffers=InputBuffers(1, 1, torch.device("cpu")),
+    )
+    state = Mock(num_tokens=1, decode_graph_eligible=True)
+    runner.gather_batch_req_state.return_value = (None if dummy_run else state, 1)
+    runner.prepare_attn.return_value = runner.prepare_dummy_attn.return_value = ((), 0)
+    runner.model_state.prepare_inputs.return_value = {}
+
+    def decode_route(stat):
+        calls.append("route")
+        return route or ModelState.decode_route(runner.model_state, stat)
+
+    def forward(desc):
+        calls.append("forward")
+        return torch.zeros(1)
+
+    runner.model_state.decode_route = decode_route
+    runner.cudagraph_manager.run_fullgraph = forward
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=1, num_reqs=1)
+    stat = CUDAGraphStat(1, 1, 0, "FULL", True)
+    for name, value in (
+        ("dispatch_cg_and_sync_dp", (desc, None)),
+        ("make_cudagraph_stats", stat),
+        ("build_slot_mappings_by_layer", {}),
+    ):
+        monkeypatch.setattr(model_runner_module, name, Mock(return_value=value))
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {"request": 1}
+    scheduler_output.total_num_scheduled_tokens = 1
+
+    GPUModelRunner.execute_model(runner, scheduler_output, dummy_run=dummy_run)
+
+    got = runner.execute_model_state.cudagraph_stats
+    assert calls == (["forward"] if dummy_run else ["forward", "route"])
+    if dummy_run:
+        assert got is None
+    elif route is None:
+        assert got is stat and stat.decode_route is None
+    else:
+        assert got.decode_route == route and got == stat
 
 
 class _StopAfterDummyBatch(Exception):

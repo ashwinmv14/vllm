@@ -243,3 +243,14 @@ def test_cudagraph_summary_shared_routine_has_no_request_limit():
         "CUDA graphs: 1 steps, 0.0% eager (configured FULL, FULL graphs for decode "
         "and prefill up to 512 tokens):"
     )
+
+
+def test_cudagraph_shape_table_ignores_the_decode_route():
+    config = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL)
+    cudagraph_logging = CUDAGraphLogging(config)
+    for route in ("mono", "not_uniform"):
+        cudagraph_logging.observe(CUDAGraphStat(3, 4, 1, "FULL", True, route))
+    (row,) = cudagraph_logging.shape_table().splitlines()[3:]
+    assert [cell.strip() for cell in row.split("|")[1:-1]] == (
+        ["3", "4", "1", "FULL", "decode", "2"]
+    )
